@@ -54,7 +54,7 @@
 <label id="presetBox">Sound
   <select id="preset"></select>
 </label>
-<div id="help">H: swap hands · M: mute</div>
+<div id="help">H: swap hands · M: mute · W: waveform</div>
 
 <script type="module">
 import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
@@ -314,6 +314,14 @@ const goBtn = document.getElementById("go");
 const statusEl = document.getElementById("status");
 const legend = document.getElementById("legend");
 
+let waveformOn = false;  // off by default; press W to show it
+function setWaveformVisible(on) {
+  waveformOn = on;
+  waveform.style.display = on ? "block" : "none";
+  legend.style.bottom = on ? "calc(var(--wave-height) + 14px)" : "18px";
+}
+setWaveformVisible(false);
+
 legend.innerHTML = KEYS.major.map((c, i) => `<div class="chip" id="chip${i}"><b id="chipName${i}">${c.name}</b>${i + 1} ✋</div>`).join("");
 let legendMode = "major";
 
@@ -382,6 +390,7 @@ goBtn.addEventListener("click", async () => {
 addEventListener("keydown", (e) => {
   if (e.key === "h" || e.key === "H") swapHands = !swapHands;
   if ((e.key === "m" || e.key === "M") && synth) { muted = !muted; synth.setMuted(muted); }
+  if (e.key === "w" || e.key === "W") setWaveformVisible(!waveformOn);
 });
 
 // ---------- Main loop ----------
@@ -517,7 +526,7 @@ function loop() {
 
 const waveData = new Float32Array(WAVE_SAMPLES);
 function drawWaveform() {
-  if (!synth?.analyser) return;
+  if (!waveformOn || !synth?.analyser) return;
   const dpr = devicePixelRatio || 1;
   const W = Math.round(waveform.clientWidth * dpr), H = Math.round(waveform.clientHeight * dpr);
   if (!W || !H) return;
