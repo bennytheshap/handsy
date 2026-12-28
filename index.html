@@ -5,10 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Handsy</title>
 <style>
+  :root { --wave-height: 76px; }
   html, body { margin: 0; height: 100%; background: #0b0d12; color: #fff; overflow: hidden;
     font-family: ui-rounded, "SF Pro Rounded", system-ui, -apple-system, "Segoe UI", sans-serif; }
   video { display: none; }
-  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #waveform { position: fixed; left: 0; right: 0; bottom: 0; width: 100%; height: var(--wave-height); display: block;
+    z-index: 4; pointer-events: none; border-top: 1px solid rgba(255,255,255,.12); backdrop-filter: blur(6px);
+    background: linear-gradient(to top, rgba(11, 13, 18, .92), rgba(11, 13, 18, .72)); }
   #start { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
     justify-content: center; gap: 18px; text-align: center; padding: 24px;
     background: radial-gradient(ellipse at center, #1a2033 0%, #0b0d12 70%); z-index: 10; }
@@ -18,7 +22,7 @@
     background: #8fd3ff; color: #0b0d12; cursor: pointer; }
   #start button:disabled { opacity: .5; cursor: wait; }
   #status { color: #ffb3b3; min-height: 1.5em; }
-  #legend { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; gap: 10px; z-index: 5; }
+  #legend { position: fixed; left: 50%; bottom: calc(var(--wave-height) + 14px); transform: translateX(-50%); display: flex; gap: 10px; z-index: 5; }
   .chip { padding: 8px 16px; border-radius: 14px; background: rgba(15, 18, 28, .6); backdrop-filter: blur(6px);
     border: 1px solid rgba(255,255,255,.12); font-size: 18px; color: #c9d2e6; transition: all .15s; text-align: center; }
   .chip b { display: block; font-size: 24px; color: #fff; }
@@ -35,6 +39,7 @@
 <body>
 <video id="video" playsinline muted></video>
 <canvas id="canvas"></canvas>
+<canvas id="waveform" aria-hidden="true"></canvas>
 
 <div id="start">
   <h1>🎹 Handsy</h1>
@@ -85,6 +90,7 @@ const OCTAVE_RANGE = 2;       // ±2 octaves from the octave hand
 const DEG_PER_OCTAVE = 28;    // hand tilt per octave step
 const DEFAULT_VOLUME = 0.75;  // used when the octave hand isn't visible
 const VOL_TOP = 0.25, VOL_BOTTOM = 0.85;  // palm height as a fraction from the top of the screen: 100% volume (75% of the way up) and 0% volume
+const WAVE_SAMPLES = 2048;    // samples drawn in the output waveform display
 
 const midiToFreq = (m) => 440 * Math.pow(2, (m - 69) / 12);
 
@@ -132,7 +138,9 @@ class Synth {
     comp.threshold.value = -18; comp.ratio.value = 3;
     this.volume = ctx.createGain();  // hand-controlled volume, separate from mute
     this.volume.gain.value = DEFAULT_VOLUME ** 2;
-    this.master.connect(this.volume).connect(comp).connect(ctx.destination);
+    this.analyser = ctx.createAnalyser();  // output feed for the bottom waveform display
+    this.analyser.fftSize = WAVE_SAMPLES;
+    this.master.connect(this.volume).connect(comp).connect(this.analyser).connect(ctx.destination);
 
     // Chain: voices → bus → drive → tremolo → filter → dry + reverb → master
     this.bus = ctx.createGain();
@@ -300,6 +308,8 @@ function thumbMetrics(w) {
 const video = document.getElementById("video");
 const canvas = document.getElementById("canvas");
 const g = canvas.getContext("2d");
+const waveform = document.getElementById("waveform");
+const wg = waveform.getContext("2d");
 const goBtn = document.getElementById("go");
 const statusEl = document.getElementById("status");
 const legend = document.getElementById("legend");
@@ -501,6 +511,45 @@ function loop() {
     octaveHand ? `volume ${Math.round(state.volume * 100)}% · tilt ${angle > 0 ? "+" : ""}${Math.round(angle)}°`
                : `no ${OCTAVE_HAND} hand · middle · volume ${Math.round(state.volume * 100)}%`,
     "#ffcf8f", fs * 0.75, true, state.volume);
+
+  drawWaveform();
+}
+
+const waveData = new Float32Array(WAVE_SAMPLES);
+function drawWaveform() {
+  if (!synth?.analyser) return;
+  const dpr = devicePixelRatio || 1;
+  const W = Math.round(waveform.clientWidth * dpr), H = Math.round(waveform.clientHeight * dpr);
+  if (!W || !H) return;
+  if (waveform.width !== W || waveform.height !== H) { waveform.width = W; waveform.height = H; }
+
+  synth.analyser.getFloatTimeDomainData(waveData);
+  wg.clearRect(0, 0, W, H);
+
+  const mid = H / 2;
+  wg.strokeStyle = "rgba(255,255,255,.12)";
+  wg.lineWidth = dpr;
+  wg.beginPath(); wg.moveTo(0, mid); wg.lineTo(W, mid); wg.stroke();
+
+  const amp = H * 0.42, gain = 2.5;
+  wg.save();
+  wg.beginPath();
+  for (let i = 0; i < waveData.length; i++) {
+    const x = (i / (waveData.length - 1)) * W;
+    const sample = Math.max(-1, Math.min(1, waveData[i] * gain));
+    const y = mid - sample * amp;
+    if (i === 0) wg.moveTo(x, y); else wg.lineTo(x, y);
+  }
+  const grad = wg.createLinearGradient(0, 0, W, 0);
+  grad.addColorStop(0, "#8fd3ff");
+  grad.addColorStop(0.5, "#f0f4ff");
+  grad.addColorStop(1, "#ffcf8f");
+  wg.strokeStyle = grad;
+  wg.lineWidth = 2 * dpr;
+  wg.lineJoin = "round"; wg.lineCap = "round";
+  wg.shadowColor = "rgba(143, 211, 255, .8)"; wg.shadowBlur = 10 * dpr;
+  wg.stroke();
+  wg.restore();
 }
 
 function drawLabel(id, target, big, small, color, size, active, meter = null) {

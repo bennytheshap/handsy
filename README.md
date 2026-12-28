@@ -8,5 +8,6 @@ Open `index.html` in Chrome (or run `python3 -m http.server` and visit http://lo
 - **Left hand** — tilt it left or right to shift down or up by up to 2 octaves. Raise or lower it to change the volume (about three-quarters of the way up the frame = loudest, near the bottom = silent). If it's not visible, chords play in octave 4 (the middle) at 75% volume.
 - **Sound** dropdown (top left) picks a synth style: Mellow Pad, Electric Piano, Blues Organ, Overdrive Rock or 80s Brass. Your choice is remembered.
 - Keys: `H` swaps left/right if they're detected backwards, `M` mutes.
+- A live waveform along the bottom of the screen shows the synth output.
 
 Hand tracking uses MediaPipe Hand Landmarker (loaded from a CDN). Sound is synthesized with Web Audio (oscillators, FM, drive, tremolo, filters and reverb).
