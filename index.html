@@ -1,0 +1,500 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Handsy</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0d12; color: #fff; overflow: hidden;
+    font-family: ui-rounded, "SF Pro Rounded", system-ui, -apple-system, "Segoe UI", sans-serif; }
+  video { display: none; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 18px; text-align: center; padding: 24px;
+    background: radial-gradient(ellipse at center, #1a2033 0%, #0b0d12 70%); z-index: 10; }
+  #start h1 { font-size: 56px; margin: 0; letter-spacing: -1px; }
+  #start p { max-width: 560px; color: #b9c2d8; font-size: 18px; line-height: 1.5; margin: 0; }
+  #start button { font-size: 22px; font-weight: 600; padding: 14px 34px; border-radius: 999px; border: none;
+    background: #8fd3ff; color: #0b0d12; cursor: pointer; }
+  #start button:disabled { opacity: .5; cursor: wait; }
+  #status { color: #ffb3b3; min-height: 1.5em; }
+  #legend { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; gap: 10px; z-index: 5; }
+  .chip { padding: 8px 16px; border-radius: 14px; background: rgba(15, 18, 28, .6); backdrop-filter: blur(6px);
+    border: 1px solid rgba(255,255,255,.12); font-size: 18px; color: #c9d2e6; transition: all .15s; text-align: center; }
+  .chip b { display: block; font-size: 24px; color: #fff; }
+  .chip.active { background: rgba(143, 211, 255, .9); color: #0b0d12; transform: translateY(-4px); }
+  .chip.active b { color: #0b0d12; }
+  #presetBox { position: fixed; top: 12px; left: 16px; z-index: 11; display: flex; align-items: center; gap: 10px;
+    font-size: 14px; font-weight: 600; color: rgba(255,255,255,.7); padding: 6px 6px 6px 14px; border-radius: 14px;
+    background: rgba(15, 18, 28, .6); backdrop-filter: blur(6px); border: 1px solid rgba(255,255,255,.12); }
+  #preset { font: inherit; font-size: 16px; color: #fff; background: #1c2233; border: 1px solid rgba(255,255,255,.18);
+    border-radius: 10px; padding: 6px 10px; cursor: pointer; }
+  #help { position: fixed; top: 12px; right: 16px; font-size: 13px; color: rgba(255,255,255,.55); z-index: 5; text-align: right; }
+</style>
+</head>
+<body>
+<video id="video" playsinline muted></video>
+<canvas id="canvas"></canvas>
+
+<div id="start">
+  <h1>🎹 Handsy</h1>
+  <p><b>Right hand:</b> hold up 1–5 fingers to play C, G, Am, F or Dm. Make a fist to stop.<br>
+     <b>Left hand:</b> tilt it left or right to shift the octave down or up.</p>
+  <button id="go" disabled>Loading hand tracker…</button>
+  <div id="status"></div>
+</div>
+
+<div id="legend"></div>
+<label id="presetBox">Sound
+  <select id="preset"></select>
+</label>
+<div id="help">H: swap hands · M: mute</div>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+// ---------- Music ----------
+// The I–V–vi–IV progression plus ii: the five most common pop chords (in C major).
+// Each voicing stays within one octave above the root C for smooth voice leading.
+const CHORDS = [
+  { name: "C",  roman: "I",  root: 0, notes: [0, 4, 7] },    // C E G
+  { name: "G",  roman: "V",  root: 7, notes: [2, 7, 11] },   // D G B
+  { name: "Am", roman: "vi", root: 9, notes: [0, 4, 9] },    // C E A
+  { name: "F",  roman: "IV", root: 5, notes: [0, 5, 9] },    // C F A
+  { name: "Dm", roman: "ii", root: 2, notes: [2, 5, 9] },    // D F A
+];
+const BASE_OCTAVE = 4;        // middle of the range (C4 = MIDI 60)
+const OCTAVE_RANGE = 2;       // ±2 octaves from the left hand
+const DEG_PER_OCTAVE = 28;    // hand tilt per octave step
+const DEFAULT_VOLUME = 0.75;  // used when the left hand isn't visible
+const VOL_TOP = 0.15, VOL_BOTTOM = 0.85;  // screen heights (fraction) for 100% and 0% volume
+
+const midiToFreq = (m) => 440 * Math.pow(2, (m - 69) / 12);
+
+// Synth presets. oscs: [waveform, frequency ratio, detune cents, amplitude].
+// Envelope: attack (s), decay (s), sustain (0–1 of peak), release (time constant, s).
+const PRESETS = [
+  { name: "Mellow Pad", genre: "pop",
+    oscs: [["triangle", 1, 0, 1], ["sawtooth", 1, -7, 0.22], ["sawtooth", 1, 7, 0.22]],
+    attack: 0.35, decay: 0, sustain: 1, release: 0.4,
+    cutoff: 1100, q: 0.7, cutoffLfo: 250, drive: 0, tremolo: null, vibrato: 3,
+    dry: 0.65, wet: 0.55, level: 1.15 },
+  { name: "Electric Piano", genre: "pop / blues",
+    oscs: [["sine", 1, 0, 1], ["sine", 2, 2, 0.12]],
+    fm: { ratio: 1, index: 2.2, decay: 0.5 },          // bell-like "tine" attack
+    attack: 0.005, decay: 1.6, sustain: 0.3, release: 0.25,
+    cutoff: 4500, q: 0.5, cutoffLfo: 0, drive: 0, tremolo: { rate: 4.2, depth: 0.35 }, vibrato: 0,
+    dry: 0.8, wet: 0.3, level: 1.1 },
+  { name: "Blues Organ", genre: "blues / rock",
+    // Drawbars 16' 8' 4' 2⅔' 2'
+    oscs: [["sine", 0.5, 0, 0.6], ["sine", 1, 0, 1], ["sine", 2, 0, 0.5], ["sine", 3, 0, 0.35], ["sine", 4, 0, 0.3]],
+    attack: 0.012, decay: 0, sustain: 1, release: 0.05,
+    cutoff: 5000, q: 0.5, cutoffLfo: 0, drive: 1.8, tremolo: { rate: 6.5, depth: 0.3 }, vibrato: 4,
+    dry: 0.8, wet: 0.25, level: 0.55, post: 0.65 },
+  { name: "Overdrive Rock", genre: "rock",
+    oscs: [["sawtooth", 1, -10, 0.6], ["sawtooth", 1, 10, 0.6], ["square", 0.5, 0, 0.4]],
+    attack: 0.01, decay: 0.4, sustain: 0.85, release: 0.15,
+    cutoff: 2600, q: 1.2, cutoffLfo: 0, drive: 9, tremolo: null, vibrato: 0,
+    dry: 0.85, wet: 0.22, level: 0.32, post: 0.42 },
+  { name: "80s Brass", genre: "pop / rock",
+    oscs: [["sawtooth", 1, -12, 0.55], ["sawtooth", 1, 12, 0.55], ["square", 1, 0, 0.2]],
+    filterEnv: { start: 350, peak: 4200, sustain: 1800, time: 0.18 },  // classic "bwaah" swell
+    attack: 0.06, decay: 0.5, sustain: 0.85, release: 0.25,
+    cutoff: 9000, q: 0.5, cutoffLfo: 0, drive: 0, tremolo: null, vibrato: 5,
+    dry: 0.7, wet: 0.45, level: 1.7 },
+];
+
+class Synth {
+  constructor() {
+    const ctx = this.ctx = new AudioContext();
+    this.voices = [];
+
+    this.master = ctx.createGain();
+    this.master.gain.value = 0.8;
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -18; comp.ratio.value = 3;
+    this.volume = ctx.createGain();  // hand-controlled volume, separate from mute
+    this.volume.gain.value = DEFAULT_VOLUME ** 2;
+    this.master.connect(this.volume).connect(comp).connect(ctx.destination);
+
+    // Chain: voices → bus → drive → tremolo → filter → dry + reverb → master
+    this.bus = ctx.createGain();
+    this.shaper = ctx.createWaveShaper();
+    this.shaper.oversample = "4x";
+    this.trem = ctx.createGain();
+    this.filter = ctx.createBiquadFilter();
+    this.filter.type = "lowpass";
+    this.post = ctx.createGain();  // per-preset output trim after the drive stage
+    this.bus.connect(this.shaper).connect(this.post).connect(this.trem).connect(this.filter);
+
+    this.cutoffLfo = ctx.createOscillator(); this.cutoffLfo.frequency.value = 0.15;
+    this.cutoffLfoAmt = ctx.createGain();
+    this.cutoffLfo.connect(this.cutoffLfoAmt).connect(this.filter.frequency); this.cutoffLfo.start();
+
+    this.tremLfo = ctx.createOscillator();
+    this.tremAmt = ctx.createGain();
+    this.tremLfo.connect(this.tremAmt).connect(this.trem.gain); this.tremLfo.start();
+
+    this.dry = ctx.createGain();
+    this.wet = ctx.createGain();
+    const verb = ctx.createConvolver(); verb.buffer = this.makeImpulse(3.5, 2.5);
+    this.filter.connect(this.dry).connect(this.master);
+    this.filter.connect(verb).connect(this.wet).connect(this.master);
+
+    this.vib = ctx.createOscillator(); this.vib.frequency.value = 4.5;
+    this.vibAmt = ctx.createGain();
+    this.vib.connect(this.vibAmt); this.vib.start();
+
+    this.setPreset(PRESETS[0]);
+  }
+
+  setPreset(p) {
+    this.releaseAll();
+    this.preset = p;
+    const t = this.ctx.currentTime, set = (param, v) => param.setTargetAtTime(v, t, 0.03);
+    set(this.filter.frequency, p.cutoff);
+    set(this.filter.Q, p.q);
+    set(this.cutoffLfoAmt.gain, p.cutoffLfo);
+    set(this.dry.gain, p.dry);
+    set(this.wet.gain, p.wet);
+    set(this.vibAmt.gain, p.vibrato);
+    set(this.post.gain, p.post ?? 1);
+    const depth = p.tremolo ? p.tremolo.depth : 0;
+    set(this.trem.gain, 1 - depth / 2);
+    set(this.tremAmt.gain, depth / 2);
+    if (p.tremolo) this.tremLfo.frequency.value = p.tremolo.rate;
+    this.shaper.curve = p.drive ? this.makeDriveCurve(p.drive) : null;
+  }
+
+  makeDriveCurve(k) {
+    const n = 2048, curve = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const x = (i / (n - 1)) * 2 - 1;
+      curve[i] = Math.tanh(k * x) / Math.tanh(k);
+    }
+    return curve;
+  }
+
+  makeImpulse(seconds, decay) {
+    const rate = this.ctx.sampleRate, len = Math.floor(rate * seconds);
+    const buf = this.ctx.createBuffer(2, len, rate);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = buf.getChannelData(ch);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+    }
+    return buf;
+  }
+
+  makeVoice(midi, level) {
+    const ctx = this.ctx, now = ctx.currentTime, f = midiToFreq(midi), p = this.preset;
+    const peak = level * p.level;
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0, now);
+    env.gain.linearRampToValueAtTime(peak, now + p.attack);
+    if (p.sustain < 1) env.gain.setTargetAtTime(peak * p.sustain, now + p.attack, p.decay / 3);
+
+    // Optional per-voice filter envelope (brass swell)
+    let out = env;
+    if (p.filterEnv) {
+      const vf = ctx.createBiquadFilter(), fe = p.filterEnv;
+      vf.type = "lowpass"; vf.Q.value = 2;
+      vf.frequency.setValueAtTime(fe.start, now);
+      vf.frequency.exponentialRampToValueAtTime(fe.peak, now + fe.time);
+      vf.frequency.setTargetAtTime(fe.sustain, now + fe.time, 0.3);
+      env.connect(vf); out = vf;
+    }
+    out.connect(this.bus);
+
+    const oscs = p.oscs.map(([type, ratio, detune, amp]) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = type; o.frequency.value = f * ratio; o.detune.value = detune; g.gain.value = amp;
+      this.vibAmt.connect(o.detune);
+      o.connect(g).connect(env); o.start(now);
+      return o;
+    });
+
+    // Optional FM on the first oscillator (electric piano tine)
+    if (p.fm) {
+      const mod = ctx.createOscillator(), idx = ctx.createGain();
+      mod.frequency.value = f * p.fm.ratio;
+      idx.gain.setValueAtTime(f * p.fm.index, now);
+      idx.gain.setTargetAtTime(f * p.fm.index * 0.08, now, p.fm.decay / 3);
+      mod.connect(idx).connect(oscs[0].frequency); mod.start(now);
+      oscs.push(mod);
+    }
+    return { env, out, oscs, release: p.release };
+  }
+
+  play(midis) {
+    this.releaseAll();
+    this.voices = midis.map((m, i) => this.makeVoice(m, i === 0 ? 0.16 : 0.11));
+  }
+
+  releaseAll() {
+    const now = this.ctx.currentTime;
+    for (const v of this.voices) {
+      v.env.gain.cancelScheduledValues(now);
+      v.env.gain.setValueAtTime(v.env.gain.value, now);
+      v.env.gain.setTargetAtTime(0, now, v.release);
+      v.oscs.forEach((o) => o.stop(now + 3));
+      setTimeout(() => { v.env.disconnect(); v.out.disconnect(); }, 3200);
+    }
+    this.voices = [];
+  }
+
+  // v in 0–1; squared so the hand movement feels even to the ear
+  setVolume(v) { this.volume.gain.setTargetAtTime(v * v, this.ctx.currentTime, 0.06); }
+
+  setMuted(m) { this.master.gain.setTargetAtTime(m ? 0 : 0.8, this.ctx.currentTime, 0.05); }
+}
+
+// ---------- Hand analysis ----------
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+
+// Count raised fingers using 3D world landmarks (metres, rotation-independent).
+function countFingers(w) {
+  let n = 0;
+  // Index, middle, ring, pinky: tip is clearly farther from the wrist than the PIP joint
+  for (const [pip, tip] of [[6, 8], [10, 12], [14, 16], [18, 20]]) {
+    if (dist(w[tip], w[0]) > dist(w[pip], w[0]) * 1.12) n++;
+  }
+  // Thumb: tip is far from the pinky base and away from the index knuckle
+  const palm = dist(w[0], w[9]);
+  if (dist(w[4], w[17]) > dist(w[2], w[17]) * 1.25 && dist(w[4], w[5]) > palm * 0.5) n++;
+  return n;
+}
+
+// ---------- App state ----------
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const g = canvas.getContext("2d");
+const goBtn = document.getElementById("go");
+const statusEl = document.getElementById("status");
+const legend = document.getElementById("legend");
+
+legend.innerHTML = CHORDS.map((c, i) => `<div class="chip" id="chip${i}"><b>${c.name}</b>${i + 1} ✋</div>`).join("");
+
+let landmarker, synth;
+let swapHands = false;  // MediaPipe's handedness labels already match the user's hands here
+let muted = false;
+let presetIdx = Math.min(PRESETS.length - 1, Math.max(0, +localStorage.getItem("handsyPreset") || 0));
+
+const presetSel = document.getElementById("preset");
+presetSel.innerHTML = PRESETS.map((p, i) => `<option value="${i}">${p.name} — ${p.genre}</option>`).join("");
+presetSel.value = presetIdx;
+presetSel.addEventListener("change", () => {
+  presetIdx = +presetSel.value;
+  localStorage.setItem("handsyPreset", presetIdx);
+  if (synth) { synth.setPreset(PRESETS[presetIdx]); state.playingKey = ""; }  // re-trigger current chord
+  presetSel.blur();  // keep H / M shortcuts working
+});
+let lastVideoTime = -1;
+
+const state = {
+  fingerCandidate: -1, candidateFrames: 0, fingers: 0,
+  octaveStep: 0,
+  volume: DEFAULT_VOLUME,
+  playingKey: "",
+  label: { left: null, right: null },  // smoothed on-screen label positions
+};
+
+async function init() {
+  try {
+    const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    const opts = (delegate) => ({
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate,
+      },
+      runningMode: "VIDEO", numHands: 2,
+      minHandDetectionConfidence: 0.6, minHandPresenceConfidence: 0.6, minTrackingConfidence: 0.5,
+    });
+    try { landmarker = await HandLandmarker.createFromOptions(vision, opts("GPU")); }
+    catch { landmarker = await HandLandmarker.createFromOptions(vision, opts("CPU")); }
+    goBtn.disabled = false;
+    goBtn.textContent = "Start camera & sound";
+  } catch (e) {
+    statusEl.textContent = "Couldn't load the hand tracker (are you online?): " + e.message;
+  }
+}
+
+goBtn.addEventListener("click", async () => {
+  goBtn.disabled = true;
+  synth = new Synth();
+  synth.setPreset(PRESETS[presetIdx]);
+  await synth.ctx.resume();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: "user" }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    document.getElementById("start").remove();
+    requestAnimationFrame(loop);
+  } catch (e) {
+    goBtn.disabled = false;
+    statusEl.textContent = "Camera access failed: " + e.message;
+  }
+});
+
+addEventListener("keydown", (e) => {
+  if (e.key === "h" || e.key === "H") swapHands = !swapHands;
+  if ((e.key === "m" || e.key === "M") && synth) { muted = !muted; synth.setMuted(muted); }
+});
+
+// ---------- Main loop ----------
+function loop() {
+  requestAnimationFrame(loop);
+  const dpr = devicePixelRatio || 1;
+  const W = innerWidth * dpr, H = innerHeight * dpr;
+  if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+  if (!video.videoWidth) return;
+
+  // "object-fit: cover" layout, mirrored like a selfie view
+  const scale = Math.max(W / video.videoWidth, H / video.videoHeight);
+  const dw = video.videoWidth * scale, dh = video.videoHeight * scale;
+  const ox = (W - dw) / 2, oy = (H - dh) / 2;
+  const toScreen = (p) => ({ x: W - (ox + p.x * dw), y: oy + p.y * dh });
+
+  g.save();
+  g.translate(W, 0); g.scale(-1, 1);
+  g.drawImage(video, ox, oy, dw, dh);
+  g.restore();
+  g.fillStyle = "rgba(8, 10, 18, 0.35)";
+  g.fillRect(0, 0, W, H);
+
+  let result = null;
+  if (video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    result = landmarker.detectForVideo(video, performance.now());
+    state.lastResult = result;
+  } else {
+    result = state.lastResult;
+  }
+
+  // Assign detected hands to the user's left/right
+  const hands = (result?.landmarks || []).map((lm, i) => {
+    let side = result.handedness[i][0].categoryName.toLowerCase();
+    if (swapHands) side = side === "left" ? "right" : "left";
+    const pts = lm.map(toScreen);
+    const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+    return { side, pts, world: result.worldLandmarks[i], cx };
+  });
+  if (hands.length === 2 && hands[0].side === hands[1].side) {
+    // Ambiguous labels: fall back to screen position (mirrored view, so right is right)
+    hands.sort((a, b) => a.cx - b.cx);
+    hands[0].side = "left"; hands[1].side = "right";
+  }
+  const left = hands.find((h) => h.side === "left");
+  const right = hands.find((h) => h.side === "right");
+
+  hands.forEach((h) => drawSkeleton(h.pts, h.side === "right" ? "#8fd3ff" : "#ffcf8f", dpr));
+
+  // Right hand → chord (debounced so passing gestures don't trigger)
+  const raw = right ? countFingers(right.world) : 0;
+  if (raw === state.fingerCandidate) state.candidateFrames++;
+  else { state.fingerCandidate = raw; state.candidateFrames = 1; }
+  if (state.candidateFrames >= 4 || !right) state.fingers = raw;
+  const chord = state.fingers >= 1 ? CHORDS[state.fingers - 1] : null;
+
+  // Left hand → octave from tilt angle (with hysteresis)
+  let angle = null;
+  if (left) {
+    const w = left.pts[0], m = left.pts[9];
+    angle = Math.atan2(m.x - w.x, -(m.y - w.y)) * 180 / Math.PI; // 0 = upright, + = tilted right
+    const target = Math.max(-OCTAVE_RANGE, Math.min(OCTAVE_RANGE, Math.round(angle / DEG_PER_OCTAVE)));
+    if (target !== state.octaveStep && Math.abs(angle - state.octaveStep * DEG_PER_OCTAVE) > DEG_PER_OCTAVE * 0.5 + 6) {
+      state.octaveStep = target;
+    }
+  } else {
+    state.octaveStep = 0;
+  }
+  const octave = BASE_OCTAVE + state.octaveStep;
+
+  // Left hand → volume from palm height (top of screen = loud, bottom = silent)
+  let volTarget = DEFAULT_VOLUME;
+  if (left) {
+    const palmY = [0, 5, 9, 13, 17].reduce((s, i) => s + left.pts[i].y, 0) / 5 / H;
+    volTarget = Math.max(0, Math.min(1, (VOL_BOTTOM - palmY) / (VOL_BOTTOM - VOL_TOP)));
+  }
+  state.volume += (volTarget - state.volume) * 0.3;
+  synth.setVolume(state.volume);
+
+  // Sound
+  const key = chord ? `${chord.name}@${octave}#${presetIdx}` : "";
+  if (key !== state.playingKey) {
+    state.playingKey = key;
+    if (chord) {
+      const c = (octave + 1) * 12; // MIDI number of C in this octave
+      synth.play([c - 12 + chord.root, ...chord.notes.map((n) => c + n)]);
+    } else {
+      synth.releaseAll();
+    }
+  }
+  CHORDS.forEach((c, i) => document.getElementById("chip" + i).classList.toggle("active", c === chord));
+
+  // Labels: float above each hand, or sit at middle-left when the hand is absent
+  const fs = Math.min(W, H) / 9;
+  const handAnchor = (h) => {
+    const minY = Math.min(...h.pts.map((p) => p.y));
+    return { x: h.cx, y: Math.max(fs * 1.2, minY - fs * 0.5), align: "center" };
+  };
+  const rightTarget = right ? handAnchor(right) : { x: 40 * dpr, y: H / 2 + fs * 1.3, align: "left" };
+  const leftTarget = left ? handAnchor(left) : { x: 40 * dpr, y: H / 2 - fs * 0.4, align: "left" };
+
+  drawLabel("right", rightTarget,
+    chord ? chord.name : (right ? "—" : "No chord"),
+    chord ? `${state.fingers} finger${state.fingers > 1 ? "s" : ""} · ${chord.roman}` : (right ? "fist = silence" : "show your right hand"),
+    "#8fd3ff", fs, !!chord);
+  drawLabel("left", leftTarget,
+    `Octave ${octave}`,
+    left ? `volume ${Math.round(state.volume * 100)}% · tilt ${angle > 0 ? "+" : ""}${Math.round(angle)}°`
+         : `no left hand · middle · volume ${Math.round(state.volume * 100)}%`,
+    "#ffcf8f", fs * 0.75, true, state.volume);
+}
+
+function drawLabel(id, target, big, small, color, size, active, meter = null) {
+  // Smooth movement; snap when switching between hand-anchored and fallback layout
+  let cur = state.label[id];
+  if (!cur || cur.align !== target.align) cur = state.label[id] = { ...target };
+  cur.x += (target.x - cur.x) * 0.35;
+  cur.y += (target.y - cur.y) * 0.35;
+
+  g.save();
+  g.textAlign = cur.align;
+  g.textBaseline = "alphabetic";
+  g.shadowColor = "rgba(0,0,0,.6)"; g.shadowBlur = size * 0.15;
+  g.font = `800 ${size}px ui-rounded, "SF Pro Rounded", system-ui, sans-serif`;
+  g.fillStyle = active ? color : "rgba(255,255,255,.45)";
+  g.fillText(big, cur.x, cur.y);
+  g.font = `600 ${size * 0.28}px ui-rounded, "SF Pro Rounded", system-ui, sans-serif`;
+  g.fillStyle = "rgba(255,255,255,.85)";
+  g.fillText(small, cur.x, cur.y + size * 0.4);
+  if (meter !== null) {
+    const w = size * 2.4, h = size * 0.09;
+    const x = cur.align === "center" ? cur.x - w / 2 : cur.x, y = cur.y + size * 0.55;
+    g.shadowBlur = 0;
+    g.fillStyle = "rgba(255,255,255,.2)";
+    g.beginPath(); g.roundRect(x, y, w, h, h / 2); g.fill();
+    g.fillStyle = color;
+    g.beginPath(); g.roundRect(x, y, Math.max(h, w * meter), h, h / 2); g.fill();
+  }
+  g.restore();
+}
+
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+               [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+function drawSkeleton(pts, color, dpr) {
+  g.save();
+  g.strokeStyle = color; g.globalAlpha = 0.7; g.lineWidth = 3 * dpr; g.lineCap = "round";
+  g.beginPath();
+  for (const [a, b] of BONES) { g.moveTo(pts[a].x, pts[a].y); g.lineTo(pts[b].x, pts[b].y); }
+  g.stroke();
+  g.fillStyle = "#fff"; g.globalAlpha = 0.9;
+  for (const p of pts) { g.beginPath(); g.arc(p.x, p.y, 3.5 * dpr, 0, Math.PI * 2); g.fill(); }
+  g.restore();
+}
+
+init();
+</script>
+</body>
+</html>
